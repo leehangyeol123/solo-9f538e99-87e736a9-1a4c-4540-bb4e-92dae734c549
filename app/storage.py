@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS archived_traces (
     service_names   TEXT NOT NULL DEFAULT '[]',
     min_start_ns    INTEGER,
     max_end_ns      INTEGER,
-    duration_ns     INTEGER
+    duration_ns     INTEGER,
+    archive_version INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS archived_spans (
@@ -65,6 +66,11 @@ CREATE INDEX IF NOT EXISTS idx_archived_spans_trace
     ON archived_spans (trace_id, seq);
 """
 
+# ``archived_traces.archive_version`` is bumped on every successful write, so a
+# trace re-exported with the same id gets a fresh version and earlier sample
+# links can be recognised as stale.  Databases created before versioning are
+# migrated in place; their existing rows get version 1.
+
 
 class ArchiveStore:
     """Thread-safe SQLite archive.
@@ -82,14 +88,30 @@ class ArchiveStore:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(SCHEMA)
+            self._migrate_locked()
             self._conn.commit()
+
+    def _migrate_locked(self) -> None:
+        columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(archived_traces)")
+        }
+        if "archive_version" not in columns:
+            self._conn.execute(
+                "ALTER TABLE archived_traces ADD COLUMN"
+                " archive_version INTEGER NOT NULL DEFAULT 1"
+            )
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
 
-    def write_trace(self, trace_id: str, spans: list[SpanRecord]) -> None:
-        """Atomically archive a whole trace.  Raises on any failure."""
+    def write_trace(self, trace_id: str, spans: list[SpanRecord]) -> int:
+        """Atomically archive a whole trace.  Raises on any failure.
+
+        Returns the new archive version.  Re-archiving the same trace id bumps
+        the version, which is what makes older slow-request sample links stale.
+        """
 
         if not spans:
             raise ValueError("refusing to archive an empty trace")
@@ -111,12 +133,18 @@ class ArchiveStore:
             conn = self._conn
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                previous = conn.execute(
+                    "SELECT archive_version FROM archived_traces WHERE trace_id = ?",
+                    (trace_id,),
+                ).fetchone()
+                version = (int(previous["archive_version"]) if previous else 0) + 1
                 conn.execute(
                     "INSERT OR REPLACE INTO archived_traces ("
                     " trace_id, first_seen_ns, last_span_ns, archived_at_ns,"
                     " span_count, error_count, root_name, root_span_id,"
-                    " service_names, min_start_ns, max_end_ns, duration_ns"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " service_names, min_start_ns, max_end_ns, duration_ns,"
+                    " archive_version"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         trace_id,
                         first_seen_ns,
@@ -130,6 +158,7 @@ class ArchiveStore:
                         min_start,
                         max_end,
                         duration,
+                        version,
                     ),
                 )
                 conn.execute("DELETE FROM archived_spans WHERE trace_id = ?", (trace_id,))
@@ -168,6 +197,7 @@ class ArchiveStore:
             except BaseException:
                 conn.rollback()
                 raise
+        return version
 
     def get_trace(self, trace_id: str) -> Optional[dict[str, Any]]:
         trace_id = trace_id.strip().lower()
@@ -195,7 +225,8 @@ class ArchiveStore:
             ).fetchone()[0]
             rows = self._conn.execute(
                 "SELECT trace_id, archived_at_ns, span_count, error_count,"
-                " root_name, service_names, duration_ns, min_start_ns"
+                " root_name, service_names, duration_ns, min_start_ns,"
+                " archive_version"
                 " FROM archived_traces ORDER BY archived_at_ns DESC"
                 " LIMIT ? OFFSET ?",
                 (limit, offset),
@@ -206,6 +237,16 @@ class ArchiveStore:
             item["service_names"] = json.loads(item.get("service_names") or "[]")
             traces.append(item)
         return traces, int(total)
+
+    def archive_version_of(self, trace_id: str) -> Optional[int]:
+        """Current archive version for ``trace_id``, or ``None`` if unarchived."""
+
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT archive_version FROM archived_traces WHERE trace_id = ?",
+                (trace_id.strip().lower(),),
+            ).fetchone()
+        return int(row["archive_version"]) if row is not None else None
 
     def count(self) -> int:
         with self._lock:

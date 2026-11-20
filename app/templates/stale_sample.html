@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Sample expired{% endblock %}
+{% block content %}
+<h2>This sample link has expired</h2>
+<p class="muted">
+  The trace <span class="mono">{{ trace_id }}</span> was archived again after the
+  window this slow-request sample came from, so the link no longer points at the
+  content that was measured. The statistics above still count the original
+  window; only the sample link is invalid.
+</p>
+<p class="small muted mono">
+  sampled archive version {{ sample_version }} · current version {{ current_version }}
+</p>
+<p>
+  <a href="/traces/{{ trace_id }}">Open the latest archive of this trace</a> ·
+  <a href="/">← Back to overview</a>
+</p>
+{% endblock %}

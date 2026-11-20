@@ -71,6 +71,8 @@ set in a `.env` file next to `docker-compose.yml`:
 | `MAX_SPANS_PER_TRACE` | `64` | distinct spans kept per trace |
 | `DB_PATH` | `/data/traces.db` | SQLite file (container) |
 | `LOG_LEVEL` | `INFO` | log level |
+| `STATS_WINDOW_SECONDS` | `600` | slow-request lookback window |
+| `SLOW_THRESHOLD_MS` | `500` | a root SERVER span slower than this is "slow" |
 
 ## Run locally
 
@@ -115,7 +117,35 @@ Only OTLP/HTTP JSON is decoded; protobuf exports receive HTTP 415.
 | `GET` | `/api/traces` | archived traces (`limit`, `offset`) |
 | `GET` | `/api/traces/{traceId}` | archived trace as JSON |
 | `POST` | `/api/archive/pause` · `/api/archive/resume` | pause / resume archiving |
+| `GET` | `/api/slow-requests?service=NAME` | slow-request stats for one service |
+| `GET` | `/api/slow-requests/services` | services with closed windows in the horizon |
 | `GET` | `/healthz` | liveness |
+
+## Slow-request statistics
+
+Pick a `service.name` on the home page to see how many requests the service
+served in the ten minutes ending now, how many of them took longer than 500 ms,
+and what share that is.
+
+A **request** is one closed collection window whose earliest-admitted rootless
+span is a `SERVER` span of that service with both timestamps present and
+`end >= start`. The window's deadline is the moment it is counted, so a window
+is attributed to the ten minutes by when it closed, not by span timestamps.
+
+Counts are recorded once when the window closes, before any archive write is
+attempted. A window that is discarded for having no ERROR span still counts,
+and pausing archiving, a failed SQLite write or a retry never changes a count.
+Only the sample is tied to the archive: candidates are sorted by duration
+descending, then by earlier deadline, then by ascending trace id, and the first
+candidate whose committed archive version still matches the window that
+produced it becomes the sample link. Only these slow candidates are looked up
+in the archive.
+
+If the same `traceId` is archived again later (its archive version bumps), the
+old sample link opens an "expired sample" page instead of the newer content.
+When no candidate has a committed archive, the page says there is no sample.
+All statistics live in memory and start empty when the process restarts; only
+the archive itself is persisted.
 
 ## Layout
 
@@ -123,6 +153,7 @@ Only OTLP/HTTP JSON is decoded; protobuf exports receive HTTP 415.
 app/otlp.py      OTLP/HTTP JSON parsing and response shaping
 app/sampler.py   window/slot state machine, dedupe, cap, pause, retry
 app/storage.py   transactional SQLite archive
+app/slow.py      rolling slow-request statistics over closed windows
 app/main.py      FastAPI app factory, routes, templates
-tests/           sampler unit tests and HTTP-level tests
+tests/           sampler, archive and HTTP-level tests
 ```

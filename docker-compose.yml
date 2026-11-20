@@ -11,6 +11,8 @@ services:
       MAX_SPANS_PER_TRACE: "${MAX_SPANS_PER_TRACE:-64}"
       DB_PATH: /data/traces.db
       LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+      STATS_WINDOW_SECONDS: "${STATS_WINDOW_SECONDS:-600}"
+      SLOW_THRESHOLD_MS: "${SLOW_THRESHOLD_MS:-500}"
     volumes:
       - sampler-data:/data
     restart: unless-stopped

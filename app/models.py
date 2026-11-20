@@ -50,8 +50,42 @@ class PendingArchive:
     trace_id: str
     spans: list[SpanRecord]
     expired_at: float
+    # Collection-window deadline, used to tie the committed archive to the
+    # slow-request statistic recorded when the window closed.
+    deadline: float = 0.0
     attempts: int = 0
     last_error: Optional[str] = None
+
+
+@dataclass
+class WindowObservation:
+    """What one closed collection window contributes to the slow-request stats.
+
+    An observation is recorded exactly once, when the window closes, so
+    dropping the trace (no ERROR span), pausing archiving, a failed write or a
+    retry can never change the counts.  ``version`` is filled in only after the
+    matching archive commit succeeds and is used to tell whether a sample link
+    still points at the archive produced by *this* window.
+    """
+
+    trace_id: str
+    deadline: float
+    root_service: Optional[str]
+    root_kind: Optional[str]
+    root_name: Optional[str]
+    root_start_ns: Optional[int]
+    root_end_ns: Optional[int]
+    version: Optional[int] = None
+
+    @property
+    def duration_ns(self) -> Optional[int]:
+        """Root-span duration, or ``None`` when the timestamps are unusable."""
+
+        if self.root_start_ns is None or self.root_end_ns is None:
+            return None
+        if self.root_end_ns < self.root_start_ns:
+            return None
+        return self.root_end_ns - self.root_start_ns
 
 
 @dataclass

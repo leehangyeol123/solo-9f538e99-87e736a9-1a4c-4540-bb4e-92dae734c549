@@ -29,6 +29,51 @@
 <p class="small muted">Complete traces waiting to be written are not listed until their commit succeeds. Their slots stay reserved until then{% if status.paused %} — archiving is paused, resume to flush them{% endif %}.</p>
 {% endif %}
 
+<h2>Slow requests</h2>
+<form class="toolbar" method="get" action="/">
+  <label for="service-select" class="muted small">service.name</label>
+  <select id="service-select">
+    <option value="">— pick a seen service —</option>
+    {% for name in services %}
+      <option value="{{ name }}" {% if name == selected_service %}selected{% endif %}>{{ name }}</option>
+    {% endfor %}
+  </select>
+  <input type="text" name="service" id="service-input" value="{{ selected_service }}"
+         placeholder="or type a service.name" class="mono" autocomplete="off">
+  <button class="primary" type="submit">Show stats</button>
+</form>
+<script>
+  // The select is a convenience that fills the text field; only the text field
+  // is submitted, so a service outside the current horizon can still be queried.
+  document.getElementById("service-select").addEventListener("change", function () {
+    if (this.value) document.getElementById("service-input").value = this.value;
+  });
+</script>
+
+{% if slow and slow.requests %}
+<div class="grid">
+  <div class="card"><div class="label">Requests</div><div class="value">{{ slow.requests }}</div>
+    <div class="small muted">{{ slow.service }} · {{ slow.windowSeconds|duration }} ending now</div></div>
+  <div class="card"><div class="label">Slow (&gt; {{ slow.thresholdNs|duration }})</div><div class="value">{{ slow.slowRequests }}</div>
+    <div class="small muted">root SERVER span duration</div></div>
+  <div class="card"><div class="label">Slow share</div><div class="value">{{ slow.slowRatio|percent }}</div>
+    <div class="small muted">{{ slow.slowRequests }} / {{ slow.requests }}</div></div>
+  <div class="card"><div class="label">Sample</div>
+    {% if slow.sample %}
+      <div class="value" style="font-size:15px"><a href="{{ slow.sample.url }}">{{ slow.sample.rootName or 'slow trace' }}</a></div>
+      <div class="small muted mono">{{ slow.sample.durationNs|duration }} · {{ slow.sample.traceId[:16] }}…{{ slow.sample.traceId[-4:] }}</div>
+    {% else %}
+      <div class="value" style="font-size:15px">—</div>
+      <div class="small muted">no slow request has a committed archive in this window</div>
+    {% endif %}
+  </div>
+</div>
+{% elif selected_service %}
+<div class="toast">No completed SERVER requests for <strong>{{ selected_service }}</strong> in the last {{ slow_window|duration }}.</div>
+{% elif not services %}
+<div class="muted small">No service has completed a counted window yet. Statistics start empty on restart.</div>
+{% endif %}
+
 <h2>Archived traces</h2>
 {% if traces %}
 <table>

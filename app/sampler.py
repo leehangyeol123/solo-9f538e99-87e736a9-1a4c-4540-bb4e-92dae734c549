@@ -30,6 +30,7 @@ from dataclasses import replace
 from typing import Callable, Optional
 
 from .models import ActiveTrace, IngestResult, PendingArchive, SpanRecord
+from .slow import SlowRequestStats
 from .storage import ArchiveStore
 
 log = logging.getLogger("tailsampler.sampler")
@@ -52,10 +53,12 @@ class TraceSampler:
         max_spans_per_trace: int = DEFAULT_MAX_SPANS,
         tick_seconds: float = 0.05,
         clock: Optional[Callable[[], float]] = None,
+        stats: Optional[SlowRequestStats] = None,
     ) -> None:
         if capacity <= 0 or max_spans_per_trace <= 0 or window_seconds <= 0:
             raise ValueError("sampler limits must be positive")
         self.store = store
+        self.stats = stats or SlowRequestStats()
         self.window_seconds = float(window_seconds)
         self.capacity = int(capacity)
         self.max_spans_per_trace = int(max_spans_per_trace)
@@ -236,17 +239,27 @@ class TraceSampler:
             for trace_id, trace in self._active.items()
             if now >= trace.deadline
         ]
+        # Observe in deadline order so the statistics' rolling window stays
+        # ordered and prunable from the left.
+        expired.sort(key=lambda item: (item[1].deadline, item[0]))
         for trace_id, trace in expired:
             del self._active[trace_id]
             self._mark_closed_locked(trace_id, now)
+            spans = sorted(trace.spans.values(), key=lambda s: (s.seq, s.span_id))
+            # Every closed window is observed once, even when it is discarded
+            # for lacking an ERROR span.  This happens before any archive write
+            # is attempted, so pause/failure/retry cannot change the counts.
+            self.stats.record_window(trace_id, trace.deadline, spans, now)
             if not trace.has_error:
                 self.totals["traces_discarded"] += 1
                 continue
             # Keep the expired snapshot and, with it, the slot.  The slot is
             # freed only when ArchiveStore.write_trace commits.
-            spans = sorted(trace.spans.values(), key=lambda s: (s.seq, s.span_id))
             self._pending[trace_id] = PendingArchive(
-                trace_id=trace_id, spans=spans, expired_at=now
+                trace_id=trace_id,
+                spans=spans,
+                expired_at=now,
+                deadline=trace.deadline,
             )
             self._next_attempt[trace_id] = now
             self._retry_delay[trace_id] = 0.0
@@ -293,7 +306,7 @@ class TraceSampler:
 
     def _write_pending(self, item: PendingArchive) -> None:
         try:
-            self.store.write_trace(item.trace_id, item.spans)
+            version = self.store.write_trace(item.trace_id, item.spans)
         except Exception as exc:
             with self._lock:
                 item.attempts += 1
@@ -314,6 +327,7 @@ class TraceSampler:
             self._retry_delay.pop(item.trace_id, None)
             self._mark_closed_locked(item.trace_id, self.clock())
             self.totals["traces_archived"] += 1
+            self.stats.mark_archived(item.trace_id, item.deadline, version)
         log.info("archived trace %s (%d spans)", item.trace_id, len(item.spans))
 
     # ----------------------------------------------------------------- stats

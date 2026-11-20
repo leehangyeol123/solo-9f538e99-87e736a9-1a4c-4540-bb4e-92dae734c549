@@ -23,6 +23,7 @@ from .sampler import (
     DEFAULT_WINDOW_SECONDS,
     TraceSampler,
 )
+from .slow import SLOW_THRESHOLD_NS, STATS_WINDOW_SECONDS, SlowRequestStats
 from .storage import ArchiveStore
 
 logging.basicConfig(
@@ -91,6 +92,13 @@ def _env_int(name: str, default: int) -> int:
     return value if value > 0 else default
 
 
+def _format_percent(ratio) -> str:
+    try:
+        return f"{float(ratio) * 100:.1f}%"
+    except (TypeError, ValueError):
+        return "—"
+
+
 # ---------------------------------------------------------------------------
 # App factory
 # ---------------------------------------------------------------------------
@@ -102,11 +110,22 @@ def create_app(
     window_seconds: Optional[float] = None,
     capacity: Optional[int] = None,
     max_spans_per_trace: Optional[int] = None,
+    stats_window_seconds: Optional[float] = None,
+    slow_threshold_ns: Optional[int] = None,
     start_sampler_thread: bool = True,
     clock: Optional[Callable[[], float]] = None,
 ) -> FastAPI:
     db_path = db_path or os.environ.get("DB_PATH", DEFAULT_DB_PATH)
     store = ArchiveStore(db_path)
+    stats = SlowRequestStats(
+        window_seconds=stats_window_seconds
+        if stats_window_seconds is not None
+        else _env_float("STATS_WINDOW_SECONDS", STATS_WINDOW_SECONDS),
+        threshold_ns=slow_threshold_ns
+        if slow_threshold_ns is not None
+        else _env_int("SLOW_THRESHOLD_MS", SLOW_THRESHOLD_NS // 1_000_000)
+        * 1_000_000,
+    )
     sampler = TraceSampler(
         store,
         window_seconds=window_seconds
@@ -119,11 +138,13 @@ def create_app(
         if max_spans_per_trace is not None
         else _env_int("MAX_SPANS_PER_TRACE", DEFAULT_MAX_SPANS),
         clock=clock,
+        stats=stats,
     )
     templates = Jinja2Templates(directory=TEMPLATE_DIR)
     templates.env.filters["pretty_json"] = _pretty_json
     templates.env.filters["duration"] = _format_duration
     templates.env.filters["utc_time"] = _format_time
+    templates.env.filters["percent"] = _format_percent
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -145,6 +166,7 @@ def create_app(
     app = FastAPI(title="OTLP Tail Sampler", lifespan=lifespan)
     app.state.store = store
     app.state.sampler = sampler
+    app.state.stats = stats
 
     def render(request: Request, name: str, context: dict, status_code: int = 200):
         return templates.TemplateResponse(
@@ -156,6 +178,13 @@ def create_app(
         context.update(extra)
         return context
 
+    def slow_stats(service: str, now: Optional[float] = None) -> dict:
+        return stats.summary(
+            service,
+            sampler.clock() if now is None else now,
+            version_lookup=store.archive_version_of,
+        )
+
     def flush_due_writes() -> None:
         """Run due archive writes inline so a page reflects just-finished work."""
         sampler.tick()
@@ -165,7 +194,17 @@ def create_app(
         return render(
             request,
             "index.html",
-            page_context(request, traces=traces, total=total, limit=50, offset=0),
+            page_context(
+                request,
+                traces=traces,
+                total=total,
+                limit=50,
+                offset=0,
+                services=stats.services(sampler.clock()),
+                selected_service="",
+                slow=None,
+                slow_window=stats.window_seconds,
+            ),
         )
 
     # -- OTLP ingest --------------------------------------------------------
@@ -213,10 +252,16 @@ def create_app(
     # -- HTML ---------------------------------------------------------------
     @app.get("/", response_class=HTMLResponse)
     async def index(
-        request: Request, limit: int = Query(50, ge=1, le=200), offset: int = 0
+        request: Request,
+        limit: int = Query(50, ge=1, le=200),
+        offset: int = 0,
+        service: Optional[str] = None,
     ):
         offset = max(0, offset)
         traces, total = store.list_traces(limit=limit, offset=offset)
+        services = stats.services(sampler.clock())
+        selected = (service or "").strip()
+        slow = slow_stats(selected) if selected else None
         return render(
             request,
             "index.html",
@@ -226,17 +271,37 @@ def create_app(
                 total=total,
                 limit=limit,
                 offset=offset,
+                services=services,
+                selected_service=selected,
+                slow=slow,
+                slow_window=stats.window_seconds,
             ),
         )
 
     @app.get("/traces/{trace_id}", response_class=HTMLResponse)
-    async def trace_detail(request: Request, trace_id: str):
+    async def trace_detail(
+        request: Request,
+        trace_id: str,
+        sampleVersion: Optional[int] = None,
+    ):
         trace = store.get_trace(trace_id)
         if trace is None:
             return render(
                 request,
                 "missing.html",
                 page_context(request, trace_id=trace_id),
+                status_code=404,
+            )
+        if sampleVersion is not None and trace.get("archive_version") != sampleVersion:
+            return render(
+                request,
+                "stale_sample.html",
+                page_context(
+                    request,
+                    trace_id=trace_id,
+                    sample_version=sampleVersion,
+                    current_version=trace.get("archive_version"),
+                ),
                 status_code=404,
             )
         return render(request, "trace.html", page_context(request, trace=trace))
@@ -270,6 +335,19 @@ def create_app(
         if trace is None:
             return JSONResponse(status_code=404, content={"error": "not archived"})
         return trace
+
+    @app.get("/api/slow-requests")
+    async def api_slow_requests(service: str = Query(..., min_length=1)) -> dict:
+        selected = service.strip()
+        if not selected:
+            return JSONResponse(
+                status_code=400, content={"error": "service is required"}
+            )
+        return slow_stats(selected)
+
+    @app.get("/api/slow-requests/services")
+    async def api_slow_services() -> dict:
+        return {"services": stats.services(sampler.clock())}
 
     @app.post("/api/archive/pause")
     async def api_pause() -> dict:
